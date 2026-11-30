@@ -1,0 +1,12 @@
+fastapi>=0.100.0,<0.112
+uvicorn[standard]>=0.27.0,<0.30
+sqlalchemy>=2.0.0,<2.1
+alembic>=1.13.0,<1.15
+psycopg2-binary>=2.9.0
+pydantic-settings>=2.2.0,<2.4
+python-jose[cryptography]>=3.3.0
+bcrypt>=4.0.0,<5.0
+python-multipart>=0.0.6
+python-dotenv>=1.0.0
+paho-mqtt>=1.6.0,<2.0
+python-dateutil>=2.8.0

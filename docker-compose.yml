@@ -1,0 +1,141 @@
+version: "3.8"
+
+###############################################################################
+# USI IoT Platform — самодостаточная платформа управления устройствами
+# (аналог RemoteXY / Blynk на собственном сервере)
+#
+# Сервисы:
+#   db      — PostgreSQL (пользователи, устройства, виджеты, телеметрия)
+#   redis   — Redis (кэш состояний устройств, сессии)
+#   mqtt    — Eclipse Mosquitto (MQTT + WebSocket для устройств и бэкенда)
+#   backend — FastAPI (REST API, JWT, загрузка прошивок, триггеры OTA)
+#   frontend— React + TypeScript + Nginx (веб-редактор дашбордов)
+#   usb-flasher — Python-агент для прошивки через COM-порт (запускается
+#                 на компьютере пользователя, где подключено устройство по USB)
+###############################################################################
+
+services:
+  ############################################################################
+  # База данных
+  ############################################################################
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-usi}
+      POSTGRES_USER: ${POSTGRES_USER:-usi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-usi_password}
+    volumes:
+      - usi_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-usi} -d ${POSTGRES_DB:-usi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+
+  ############################################################################
+  # Кэш / broker состояний
+  ############################################################################
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - usi_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  ############################################################################
+  # MQTT брокер — устройства 연결ятся сюда (ESP8266/ESP32)
+  ############################################################################
+  mqtt:
+    image: eclipse-mosquitto:2.0
+    restart: unless-stopped
+    volumes:
+      - ./mqtt/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - usi_mqtt_data:/mosquitto/data
+      - usi_mqtt_log:/mosquitto/log
+    ports:
+      - "${MQTT_PORT:-1883}:1883"     # классический MQTT (TCP)
+      - "${MQTT_WS_PORT:-9001}:9001" # MQTT over WebSocket (для браузера)
+    healthcheck:
+      test: ["CMD", "mosquitto_pub", "-h", "127.0.0.1", "-t", "usi/healthcheck", "-m", "ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  ############################################################################
+  # Бэкенд API (FastAPI + SQLAlchemy + Alembic + paho-mqtt)
+  ############################################################################
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      mqtt:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-usi}:${POSTGRES_PASSWORD:-usi_password}@db:5432/${POSTGRES_DB:-usi}
+      REDIS_URL: redis://redis:6379/0
+      MQTT_HOST: mqtt
+      MQTT_PORT: ${MQTT_PORT:-1883}
+      MQTT_USER: ${MQTT_USER:-}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+      JWT_ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
+      FIRMWARE_DIR: /app/static/firmware
+      BACKEND_URL: ${BACKEND_URL:-http://localhost:8000}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://frontend:80}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - usi_firmware:/app/static/firmware   # загруженные .bin/.hex прошивки
+
+  ############################################################################
+  # Фронтенд (React + TypeScript, раздаётся через Nginx)
+  ############################################################################
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000/api}
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+
+  ############################################################################
+  # USB-флашер — опциональный агент для прямой прошивки через Serial/COM.
+  # Запускается на ПК пользователя, к которому подключено устройство.
+  # В контейнере требуется проброс устройства: devices: - "/dev/ttyUSB0:/dev/ttyUSB0"
+  ############################################################################
+  usb-flasher:
+    build: ./usb-flasher
+    restart: "no"                      # не поднимаем автоматически — запускаем вручную
+    privileged: true
+    devices:
+      - "/dev/ttyUSB0:/dev/ttyUSB0"    # пример: проброс COM-порта из хоста
+    environment:
+      API_BASE_URL: http://backend:8000/api
+      USB_FLASHER_PORT: /dev/ttyUSB0
+      USB_FLASHER_BAUD: "115200"
+      USB_FLASHER_POLL_INTERVAL: "5"
+    volumes:
+      - usi_firmware:/app/firmware:ro  # прошивки, отданные бэкендом (read-only)
+
+volumes:
+  usi_db_data:
+  usi_redis_data:
+  usi_mqtt_data:
+  usi_mqtt_log:
+  usi_firmware:
